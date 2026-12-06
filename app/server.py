@@ -1,12 +1,10 @@
 """Flask 路由：演练页 + 发布/快照/试读 API + 在线地图与组副本文件服务。"""
 from __future__ import annotations
 
-import json
-import os
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from . import config, storage
+from . import config
 from .engine import DrillEngine, DrillError
 
 
@@ -57,7 +55,8 @@ def create_app() -> Flask:
     def api_publish():
         body = request.get_json(silent=True) or {}
         slow_ms = body.get("slow_ms", 0)
-        record = engine.publish(slow_ms=slow_ms)
+        failpoint = body.get("failpoint")
+        record = engine.publish(slow_ms=slow_ms, failpoint=failpoint)
         return jsonify({"ok": True, "publish": record}), 201
 
     # ------------------------------------------------------------------ #
@@ -93,26 +92,55 @@ def create_app() -> Flask:
         return send_file(path, mimetype="image/png", max_age=0)
 
     # ------------------------------------------------------------------ #
-    # 在线地图服务：始终读两个 PVC 的当前发布
+    # 在线地图服务：以发布记录中的活动版本为准
+    #
+    # /api/live/index 返回的索引带有 version；页面随后应使用
+    # /api/live/versions/<version>/tiles/... 读取同一版瓦片。
+    # 不带版本的 /api/live/tiles/... 只在请求瞬间取活动版本，适合单张读取；
+    # 批量读图必须带版本，否则换版后可能混用两版索引/瓦片。
     # ------------------------------------------------------------------ #
     @app.get("/api/live/index")
     def api_live_index():
-        pointer = storage.read_current(config.INDEX_ROOT)
-        if pointer is None:
-            return jsonify({"ok": False, "error_code": "no_publish"}), 404
-        manifest_path = config.INDEX_ROOT / pointer["index_path"]
-        if not manifest_path.is_file():
-            return jsonify({"ok": False, "error_code": "index_missing"}), 404
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return jsonify({"ok": True, "pointer": pointer, "index": manifest})
+        bundle = engine.live_index()
+        return jsonify({
+            "ok": True,
+            "version": bundle["version"],
+            "pointer": {
+                "version": bundle["version"],
+                "published_at": bundle["published_at"],
+                "index_sha256": bundle["index_sha256"],
+                "tile_count": bundle["tile_count"],
+            },
+            "available_versions": bundle["available_versions"],
+            "index": bundle["index"],
+        })
+
+    @app.get("/api/live/versions/<version>/index")
+    def api_live_version_index(version: str):
+        bundle = engine.live_index(version)
+        return jsonify({
+            "ok": True,
+            "version": bundle["version"],
+            "pointer": {
+                "version": bundle["version"],
+                "published_at": bundle["published_at"],
+                "index_sha256": bundle["index_sha256"],
+                "tile_count": bundle["tile_count"],
+            },
+            "index": bundle["index"],
+        })
+
+    @app.get("/api/live/versions/<version>/tiles/<path:rel>")
+    def api_live_version_tile(version: str, rel: str):
+        _version, path = engine.live_tile_path(rel, version)
+        return send_file(path, mimetype="image/png", max_age=0)
 
     @app.get("/api/live/tiles/<path:rel>")
     def api_live_tile(rel: str):
-        resolved = storage.resolve_live_tile(rel)
-        if resolved is None:
-            return jsonify({"ok": False, "error_code": "tile_not_found"}), 404
-        _version, path = resolved
-        return send_file(path, mimetype="image/png", max_age=0)
+        _version, path = engine.live_tile_path(rel)
+        resp = send_file(path, mimetype="image/png", max_age=0)
+        resp.headers["X-Map-Version"] = _version
+        return resp
 
     # ------------------------------------------------------------------ #
     # 错误处理

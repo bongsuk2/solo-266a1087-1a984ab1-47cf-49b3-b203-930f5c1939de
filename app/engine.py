@@ -1,28 +1,29 @@
-"""快照演练编排引擎：发布台账、停写屏障、快照组状态机、字节计量与试读。
+"""快照演练编排引擎：发布记录、停写屏障、快照组状态机、字节计量与试读。
 
-时序模型（与需求逐条对应）：
+发布一致性（与需求逐条对应）：
 
-1. POST /api/groups 在请求线程内同步完成“建组 + 捕获发起时最后完成发布
-   target_version + 打开全局停写窗口 + 启动到点强制恢复定时器”，然后才
-   启动后台编排线程。因此接口返回后新发布立即被拒（409）。
-2. 编排线程先执行“固定版本”阶段（pin_delay 为演练用模拟耗时）。固定提交
-   成功的同一临界区内结束停写窗口、取消定时器、恢复写入，记录真实停写时长。
-3. 若停写上限到期时版本仍未固定（截止定时器先拿到屏障），定时器强制恢复
-   写入并把组标记为 version_not_pinned_by_deadline —— 该组不可试读。
-4. 固定之后两个卷任务并行：按各自配置 sleep 模拟快照耗时；fail=true 则
-   该卷失败；成功则整卷复制到 staging 中间副本（ByteMeter 统计峰值），
-   再 rename 提升为 snapshots/<gid>/<vol>。
-5. 两卷都成功后，用发布台账里的索引/瓦片哈希校验组副本；任一失败或校验
-   不过，组 failed 且不可试读；更早的 completed 组不受影响，照常试读。
-
-版本数据采用“不可变版本目录 + 原子 current 指针”，所以停写在版本固定点
-结束后，后台卷拷贝即使与新发布并发，也只会读到完整的不可变旧版本树；
-试读严格按 pinned_version 从组副本读取并校验哈希。
+1. 一次发布先在两个卷把新版本的不可变数据完整写好、读回校验（见
+   ``storage.prepare_release``），此时新版还不可见，在线读图继续使用旧版。
+2. 随后把该发布写入持久“发布记录”（``STATE_DIR/releases.json``）。记录
+   落盘成功是唯一的提交点：在线读图、试读对照和“新发起的快照目标”都只认
+   发布记录，不认卷上的 current 指针。两卷数据 + 发布记录都写妥之后，新版
+   才被使用。
+3. 卷写入、读回校验或发布记录落盘任一失败，接口返回错误；该版本的两卷
+   目录被 best-effort 删除，记录不追加。重启后仍以发布记录中最后一次完成
+   的发布为准，故障解除后可直接再发版。
+4. 快照组在发起请求内同步固定发布记录中最后一次完成的版本；停写、到点
+   强制恢复与组状态机语义保持不变。
+5. 在线读图支持“按版本读取”：页面先取一份索引后，所有同版瓦片都用该
+   ``version`` 的固定路径读取；换版后仍能读完同一版瓦片。
+6. 重启恢复：以 ``STATE_DIR/releases.json`` 中最后一条两卷数据校验通过的
+   记录为在线版本；旧版 ``drill.json`` 仅在无新发布记录时迁移，且不会沿用
+   可能错位的卷上 ``current`` 指针。
 """
 from __future__ import annotations
 
 import copy
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -73,6 +74,16 @@ class GroupNotReadable(DrillError):
     code = "group_not_readable"
 
 
+class PublishFailed(DrillError):
+    status = 500
+    code = "publish_failed"
+
+
+class LiveVersionNotFound(DrillError):
+    status = 404
+    code = "live_version_not_found"
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -85,6 +96,9 @@ def _clamp(value: Any, default: float, lo: float, hi: float) -> float:
     if v != v:  # NaN
         return default
     return min(hi, max(lo, v))
+
+
+PUBLISH_FAILPOINTS = ("tiles", "tiles_partial", "index", "record")
 
 
 # --------------------------------------------------------------------------- #
@@ -134,11 +148,13 @@ class DrillEngine:
         self.state_lock = threading.RLock()
         self.write_lock = threading.RLock()  # 串行化发布写操作
 
-        self.publishes: list[dict] = []
-        self.groups: dict[str, dict] = {}
-        self.group_order: list[str] = []
+        self.publishes: list[dict] = []  # 已完成发布记录（含 index/tiles 清单）
         self.publish_seq = 0
         self.group_seq = 0
+        self.groups: dict[str, dict] = {}
+        self.group_order: list[str] = []
+        self.active_version: str | None = None
+        self.release_source = "none"  # ledger / legacy / none
         self.settings: dict[str, float] = {
             "stop_limit_s": config.DEFAULT_STOP_LIMIT_S,
             "pin_delay_s": 0.2,
@@ -149,6 +165,7 @@ class DrillEngine:
             "groups_completed": 0,
             "groups_failed": 0,
             "rejected_writes_total": 0,
+            "publish_failures_total": 0,
             "intermediate_bytes_copied": 0,
             "peak_intermediate_bytes": 0,
         }
@@ -158,8 +175,16 @@ class DrillEngine:
         self.meter = storage.ByteMeter(peak_baseline=0)
 
         self._load_state()
+        self._load_releases()
         self.meter.peak = int(self.stats.get("peak_intermediate_bytes", 0))
-        self._log("引擎已启动，两个 PVC 卷与快照目录就绪", "ok")
+        if self.active_version:
+            self._log(
+                f"引擎已启动；按发布记录恢复最后一次完成的发布 {self.active_version}"
+                f"（来源：{self.release_source}）",
+                "ok",
+            )
+        else:
+            self._log("引擎已启动，两个 PVC 卷与快照目录就绪；尚无完成的发布", "ok")
 
     # --------------------------- 持久化 --------------------------- #
     def _load_state(self) -> None:
@@ -169,8 +194,7 @@ class DrillEngine:
             data = json.loads(config.STATE_FILE.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
-        self.publishes = data.get("publishes", [])
-        self.publish_seq = int(data.get("publish_seq", len(self.publishes)))
+        self.publish_seq = int(data.get("publish_seq", 0))
         self.group_seq = int(data.get("group_seq", 0))
         self.settings.update(data.get("settings", {}))
         self.stats.update(data.get("stats", {}))
@@ -190,6 +214,172 @@ class DrillEngine:
             self.events.append(ev)
             self.event_seq = max(self.event_seq, ev.get("id", 0))
 
+    def _normalize_release(self, rec: dict) -> dict | None:
+        """校验一条发布记录的字段；缺 index 清单或结构的记录不可用。"""
+        try:
+            version = str(rec["version"])
+            seq = int(rec["seq"])
+            if not storage.VERSION_RE.match(version):
+                return None
+            if not isinstance(rec.get("tiles"), list):
+                return None
+            index = rec.get("index")
+            if not isinstance(index, dict):
+                return None
+            out = {
+                "version": version,
+                "seq": seq,
+                "published_at": rec.get("published_at") or "",
+                "tile_count": int(index.get("tile_count") or len(rec["tiles"])),
+                "index_bytes": int(rec.get("index_bytes") or 0),
+                "tiles_bytes": int(rec.get("tiles_bytes") or index.get("tiles_bytes") or 0),
+                "index_sha256": rec.get("index_sha256") or "",
+                "tiles": rec["tiles"],
+                "index": index,
+                "legacy": bool(rec.get("legacy")),
+            }
+            out["total_bytes"] = out["index_bytes"] + out["tiles_bytes"]
+            return out
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _load_releases(self) -> None:
+        """从持久发布记录恢复；无记录时迁移旧版 drill.json 的 publishes。
+
+        旧实现先切 current 指针、后写台账：指针可能指向一个未完成发布，
+        因此迁移只采用旧台账（最后一次完成发布）中两卷数据均可校验的记录。
+        """
+        ledger: list[dict] | None = None
+        if config.RELEASES_FILE.exists():
+            try:
+                raw = json.loads(config.RELEASES_FILE.read_text(encoding="utf-8"))
+                ledger = raw.get("releases", []) if isinstance(raw, dict) else None
+                self.release_source = "ledger"
+            except (OSError, json.JSONDecodeError):
+                self._log("发布记录文件损坏，改从旧台账恢复", "error")
+                ledger = None
+        if ledger is None:
+            ledger = self._migrate_legacy_publishes()
+            if ledger:
+                self.release_source = "legacy"
+        else:
+            ledger = [r for r in (self._normalize_release(x) for x in ledger) if r]
+
+        # 记录只保留 seq 唯一且连续可用的条目（防止手改记录造成版本号错乱）
+        deduped: list[dict] = []
+        seen: set[str] = set()
+        for rec in sorted(ledger, key=lambda r: r["seq"]):
+            if rec["version"] in seen:
+                continue
+            seen.add(rec["version"])
+            deduped.append(rec)
+        ledger = deduped
+        self.publishes = ledger
+        seqs = [r["seq"] for r in self.publishes]
+        self.publish_seq = max([self.publish_seq] + seqs)
+
+        # 从最新记录向前找两卷数据仍完整的发布；最新损坏则回退到最后可用版本
+        for rec in reversed(self.publishes):
+            if storage.release_data_intact(rec["version"]):
+                self.active_version = rec["version"]
+                break
+            self._log(
+                f"发布 {rec['version']} 的卷数据缺失或损坏，回退到更早的已完成发布",
+                "warn",
+            )
+
+        if self.publishes:
+            # 记录已存在：清理未提交 / 写盘失败留下的版本目录，避免复用序号撞车
+            keep = {r["version"] for r in self.publishes}
+            removed = storage.cleanup_orphan_versions(keep)
+            if removed:
+                self._log(f"启动清理 {len(removed)} 个未完成发布的孤儿版本目录", "warn")
+            self._sync_pointers_best_effort()
+        else:
+            self._log("未找到完成的发布记录；在线读图等待首次发布", "warn")
+
+    def _migrate_legacy_publishes(self) -> list[dict]:
+        """把旧版 drill.json 的 publishes 迁移为带 index 清单的发布记录。"""
+        if not config.STATE_FILE.exists():
+            return []
+        try:
+            data = json.loads(config.STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        migrated: list[dict] = []
+        for rec in data.get("publishes", []):
+            try:
+                version = str(rec["version"])
+                if not storage.VERSION_RE.match(version):
+                    continue
+                if not storage.release_data_intact(version):
+                    continue
+                index = storage._read_json(storage.release_index_file(version))
+                if not index or index.get("version") != version:
+                    continue
+                # 旧版索引按原始字节哈希记录；不同序列化方式不可重算比较，
+                # 两卷数据完整性已由 release_data_intact 全量核对。
+                norm = self._normalize_release({**rec, "index": index, "legacy": True})
+                if norm:
+                    migrated.append(norm)
+            except (KeyError, TypeError, ValueError):
+                continue
+        if migrated:
+            self._log(
+                f"已从旧台账迁移 {len(migrated)} 条两卷数据完整的发布记录",
+                "ok",
+            )
+        return migrated
+
+    def _persist_release_ledger_locked(self, releases: list[dict]) -> None:
+        """原子写发布记录；失败抛 PublishFailed（该次发布不得被使用）。"""
+        payload = {"updated_at": _now_iso(), "schema": 2, "releases": releases}
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            storage.atomic_write_bytes(config.RELEASES_FILE, data)
+        except OSError as exc:
+            raise PublishFailed(
+                f"发布记录写入失败（{config.RELEASES_FILE}）：{exc}；"
+                "本次发布未提交，原卷仍使用上一次完成的发布"
+            ) from exc
+
+    def _sync_pointers_best_effort(self) -> None:
+        """把派生 current 指针指向账本中的活动版本（仅供展示/兼容）。
+
+        权威版本来自发布记录；这里失败只记警告，不影响按记录读图。
+        """
+        if not self.active_version:
+            return
+        rec = next((r for r in self.publishes if r["version"] == self.active_version), None)
+        if rec is None:
+            return
+        tiles_pointer = {
+            "version": rec["version"],
+            "published_at": rec["published_at"],
+            "tile_root": f"versions/{rec['version']}",
+            "tile_count": rec["tile_count"],
+            "tiles_bytes": rec["tiles_bytes"],
+            "index_sha256": rec["index_sha256"],
+        }
+        index_pointer = {
+            "version": rec["version"],
+            "published_at": rec["published_at"],
+            "index_path": f"versions/{rec['version']}/index.json",
+            "index_sha256": rec["index_sha256"],
+            "tile_count": rec["tile_count"],
+        }
+        try:
+            storage.atomic_write_bytes(
+                config.TILES_ROOT / "current.json",
+                storage._json_bytes(tiles_pointer),
+            )
+            storage.atomic_write_bytes(
+                config.INDEX_ROOT / "current.json",
+                storage._json_bytes(index_pointer),
+            )
+        except OSError as exc:
+            self._log(f"派生 current 指针写入失败（不影响按发布记录读图）：{exc}", "warn")
+
     def _persist_locked(self) -> None:
         self.stats["peak_intermediate_bytes"] = max(
             int(self.stats.get("peak_intermediate_bytes", 0)), self.meter.peak
@@ -199,14 +389,13 @@ class DrillEngine:
             "group_seq": self.group_seq,
             "settings": self.settings,
             "stats": self.stats,
-            "publishes": self.publishes,
             "groups": [self.groups[gid] for gid in self.group_order],
             "events": list(self.events)[-100:],
         }
         tmp = config.STATE_FILE.with_name(f".drill-{time.time_ns()}.tmp")
         try:
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os_replace(tmp, config.STATE_FILE)
+            os.replace(tmp, config.STATE_FILE)
         except OSError:
             try:
                 tmp.unlink(missing_ok=True)
@@ -243,51 +432,105 @@ class DrillEngine:
             return dict(self.settings)
 
     # --------------------------- 发布 --------------------------- #
-    def publish(self, slow_ms: float = 0.0) -> dict:
+    def _active_release_locked(self) -> dict | None:
+        if not self.active_version:
+            return None
+        return next(
+            (r for r in self.publishes if r["version"] == self.active_version), None
+        )
+
+    def publish(self, slow_ms: float = 0.0, failpoint: str | None = None) -> dict:
+        """两阶段发布：先写两卷数据，再提交发布记录（唯一可见点）。"""
+        slow_ms = _clamp(slow_ms, 0.0, 0.0, 5000.0)
+        failpoint = failpoint if failpoint in PUBLISH_FAILPOINTS else None
+
         # 快速路径：停写中直接拒绝（计数在锁内补记）
-        if self.stop is not None and self.stop.active:
-            self._reject_write()
-            raise WriteStopped("停写窗口内禁止发布；到达停写上限后会自动恢复写入")
+        with self.state_lock:
+            if self.stop is not None and self.stop.active:
+                self._reject_write_locked()
+                raise WriteStopped("停写窗口内禁止发布；到达停写上限后会自动恢复写入")
 
         with self.write_lock:
             with self.state_lock:
                 if self.stop is not None and self.stop.active:
                     self._reject_write_locked()
                     raise WriteStopped("停写窗口内禁止发布；到达停写上限后会自动恢复写入")
-                self.publish_seq += 1
-                seq = self.publish_seq
+                seq = max([self.publish_seq] + [r["seq"] for r in self.publishes]) + 1
                 published_at = _now_iso()
-                if slow_ms > 0:
-                    time.sleep(min(float(slow_ms), 5000) / 1000.0)
 
-            release = storage.publish_release(seq, published_at)
+            version = f"v{seq:04d}"
+            try:
+                release = storage.prepare_release(
+                    seq, published_at, failpoint=failpoint, slow_ms=slow_ms
+                )
+            except storage.PublishError as exc:
+                storage.discard_release_data(version)
+                with self.state_lock:
+                    self.stats["publish_failures_total"] += 1
+                    self._log(f"发布 {version} 失败：{exc}", "error")
+                    self._persist_locked()
+                raise PublishFailed(
+                    f"{exc}；本次发布未完成，在线读图与快照仍使用 "
+                    f"{self.active_version or '无（尚无完成发布）'}"
+                ) from exc
+            except BaseException as exc:
+                storage.discard_release_data(version)
+                with self.state_lock:
+                    self.stats["publish_failures_total"] += 1
+                    self._log(f"发布 {version} 异常失败：{exc!r}", "error")
+                    self._persist_locked()
+                raise PublishFailed(f"发布 {version} 失败：{exc!r}") from exc
 
-            record = {
-                "version": release.version,
-                "seq": release.seq,
-                "published_at": release.published_at,
-                "tile_count": len(release.tiles),
-                "index_bytes": release.index_bytes,
-                "tiles_bytes": release.tiles_bytes,
-                "total_bytes": release.total_bytes,
-                "index_sha256": release.index_sha256,
-                "tiles": release.tiles,
-            }
+            if failpoint == "record":
+                # 演练注入：两卷数据已写好，但发布记录提交失败 -> 回滚不可见
+                storage.discard_release_data(version)
+                with self.state_lock:
+                    self.stats["publish_failures_total"] += 1
+                    self._log(
+                        f"发布 {version} 的两卷数据已写入，但发布记录提交失败；"
+                        "按回滚处理，在线读图仍用上一次完成发布",
+                        "error",
+                    )
+                    self._persist_locked()
+                raise PublishFailed(
+                    f"发布 {version} 发布记录写入失败（演练注入）；本次发布未提交，"
+                    f"在线读图仍使用 {self.active_version or '无（尚无完成发布）'}"
+                )
+
+            record = release.to_record()
             with self.state_lock:
-                self.publishes.append(record)
+                candidate = [*copy.deepcopy(self.publishes), record]
+                try:
+                    self._persist_release_ledger_locked(candidate)
+                except PublishFailed as exc:
+                    storage.discard_release_data(version)
+                    self.stats["publish_failures_total"] += 1
+                    self._log(
+                        f"发布 {version} 发布记录写入失败：{exc}；"
+                        f"本次发布未提交，在线读图仍使用 "
+                        f"{self.active_version or '无（尚无完成发布）'}",
+                        "error",
+                    )
+                    self._persist_locked()
+                    raise PublishFailed(
+                        f"发布 {version} 发布记录写入失败：{exc}；"
+                        f"本次发布未提交，在线读图仍使用 "
+                        f"{self.active_version or '无（尚无完成发布）'}"
+                    ) from exc
+                # 提交成功：从这里开始新版才用于在线读图与新发起的快照
+                self.publishes = candidate
+                self.publish_seq = seq
+                self.active_version = version
                 self.stats["publishes_total"] += 1
                 self._log(
-                    f"发布完成 {record['version']}：{record['tile_count']} 张瓦片，"
+                    f"发布完成 {version}：{record['tile_count']} 张瓦片，"
                     f"共 {record['total_bytes']:,} 字节（索引 {record['index_bytes']:,} / "
-                    f"瓦片 {record['tiles_bytes']:,}）",
+                    f"瓦片 {record['tiles_bytes']:,}）；两卷数据与发布记录均已写妥",
                     "ok",
                 )
                 self._persist_locked()
+                self._sync_pointers_best_effort()
             return copy.deepcopy(record)
-
-    def _reject_write(self) -> None:
-        with self.state_lock:
-            self._reject_write_locked()
 
     def _reject_write_locked(self) -> None:
         s = self.stop
@@ -319,12 +562,13 @@ class DrillEngine:
                 raise StopAlreadyActive(
                     f"已有停写窗口进行中（组 {self.stop.group_id}），请等待版本固定完成"
                 )
-            if not self.publishes:
+            active = self._active_release_locked()
+            if active is None:
                 raise NoCompletedPublish("尚无任何完成的发布，请先发布新版地图再发起快照")
 
             self.group_seq += 1
             gid = f"G{self.group_seq:04d}"
-            target = self.publishes[-1]["version"]  # 快照发起时最后一次完成的发布
+            target = active["version"]  # 发布记录中最后一次完成的发布
             now = _now_iso()
             g: dict[str, Any] = {
                 "id": gid,
@@ -368,7 +612,7 @@ class DrillEngine:
             g["stop"]["deadline_at"] = session.deadline_iso
             self._gev_locked(
                 g,
-                f"发起双卷快照；快照发起时最后完成发布为 {target}，记为固定目标",
+                f"发起双卷快照；发布记录中最后一次完成发布为 {target}，记为固定目标",
             )
             self._gev_locked(
                 g,
@@ -576,7 +820,7 @@ class DrillEngine:
             target = g["pinned_version"]
             pin_rec = next((p for p in self.publishes if p["version"] == target), None)
             if pin_rec is None:
-                self._fail_group(gid, "pin_record_missing", f"台账中找不到固定版本 {target}")
+                self._fail_group(gid, "pin_record_missing", f"发布记录中找不到固定版本 {target}")
                 return
 
             verification = storage.verify_group(
@@ -646,6 +890,18 @@ class DrillEngine:
             out["stop"]["rejected_writes"] = s.rejected_writes
         return out
 
+    def _live_summary_locked(self) -> dict:
+        rec = self._active_release_locked()
+        if rec is None:
+            return {"version": None, "published_at": None, "index_sha256": None,
+                    "tile_count": 0}
+        return {
+            "version": rec["version"],
+            "published_at": rec["published_at"],
+            "index_sha256": rec["index_sha256"],
+            "tile_count": rec["tile_count"],
+        }
+
     def state(self) -> dict:
         with self.state_lock:
             stop_public = None
@@ -670,6 +926,7 @@ class DrillEngine:
                 "time": _now_iso(),
                 "settings": dict(self.settings),
                 "stop": stop_public,
+                "live": self._live_summary_locked(),
                 "volumes": {
                     "tiles": {
                         "name_cn": "瓦片卷（PVC: map-tiles-pvc）",
@@ -683,7 +940,7 @@ class DrillEngine:
                     },
                 },
                 "publishes": [
-                    {k: v for k, v in p.items() if k != "tiles"}
+                    {k: v for k, v in p.items() if k not in ("tiles", "index")}
                     for p in copy.deepcopy(self.publishes)
                 ],
                 "groups": [
@@ -693,6 +950,46 @@ class DrillEngine:
                 "events": list(self.events)[-120:],
                 "stats": {**self.stats, **self.meter.snapshot()},
             }
+
+    def live_index(self, version: str | None = None) -> dict:
+        """在线索引；version 为空时取发布记录中的活动版本。"""
+        with self.state_lock:
+            if version is None:
+                rec = self._active_release_locked()
+                if rec is None:
+                    raise LiveVersionNotFound("尚无任何完成的发布")
+            else:
+                rec = next((p for p in self.publishes if p["version"] == version), None)
+                if rec is None:
+                    raise LiveVersionNotFound(f"版本 {version} 不是已完成的发布")
+            return {
+                "version": rec["version"],
+                "published_at": rec["published_at"],
+                "index_sha256": rec["index_sha256"],
+                "tile_count": rec["tile_count"],
+                "index": copy.deepcopy(rec["index"]),
+                "available_versions": [p["version"] for p in self.publishes],
+            }
+
+    def live_tile_path(self, rel: str, version: str | None = None) -> tuple[str, Path]:
+        """返回 (版本, 路径)；用于“同版瓦片”读取。
+
+        指定 version 时只允许读取该已完成发布的不可变版本树，即使期间又发布了
+        新版，已取到索引的页面依然能按该 version 读完同版瓦片。
+        """
+        with self.state_lock:
+            if version is None:
+                rec = self._active_release_locked()
+                if rec is None:
+                    raise LiveVersionNotFound("尚无任何完成的发布")
+                version = rec["version"]
+            rec = next((p for p in self.publishes if p["version"] == version), None)
+        if rec is None:
+            raise LiveVersionNotFound(f"版本 {version} 不是已完成的发布")
+        path = storage.resolve_release_tile(version, rel)
+        if path is None or not path.is_file():
+            raise LiveVersionNotFound(f"版本 {version} 中没有瓦片 {rel}")
+        return version, path
 
     def trial_read(self, gid: str) -> dict:
         g = self.get_group(gid)
@@ -704,15 +1001,15 @@ class DrillEngine:
         target = g["pinned_version"]
         pin_rec = next((p for p in self.publishes if p["version"] == target), None)
         if pin_rec is None:
-            raise GroupNotReadable(f"快照组 {gid} 固定版本 {target} 的台账记录缺失")
+            raise GroupNotReadable(f"快照组 {gid} 固定版本 {target} 的发布记录缺失")
 
         index_path = storage.resolve_group_index(gid, target)
         if index_path is None or not index_path.is_file():
             raise GroupNotReadable(f"快照组 {gid} 内找不到索引副本")
         index_manifest = json.loads(index_path.read_text(encoding="utf-8"))
 
-        # 瓦片清单同样取自该组副本内的索引（试读不回退读在线卷或台账数据）；
-        # 台账哈希已在组完成时由 verify_group 对副本做过全量比对。
+        # 瓦片清单同样取自该组副本内的索引（试读不回退读在线卷或记录数据）；
+        # 记录中的哈希已在组完成时由 verify_group 对副本做过全量比对。
         tiles = [
             {
                 "path": t["path"],
@@ -723,6 +1020,12 @@ class DrillEngine:
             }
             for t in index_manifest["tiles"]
         ]
+        with self.state_lock:
+            live = self._live_summary_locked()
+        # 对照列固定为本次试读开始时的在线版本；之后换版也不会混入新瓦片
+        live_tile_base = (
+            f"/api/live/versions/{live['version']}/tiles" if live["version"] else None
+        )
         return {
             "group_id": gid,
             "pinned_version": target,
@@ -732,6 +1035,11 @@ class DrillEngine:
             "verification": g["verification"],
             "index": index_manifest,
             "tiles": tiles,
+            "live": {
+                **live,
+                "tile_base": live_tile_base,
+                "same_as_group": live["version"] == target,
+            },
         }
 
     def readable_group_or_raise(self, gid: str) -> dict:
@@ -755,8 +1063,3 @@ class DrillEngine:
         if path is None or not path.is_file():
             raise GroupNotFound(f"快照组 {gid} 中没有瓦片 {rel}")
         return path
-
-
-def os_replace(src: Path, dst: Path) -> None:
-    import os
-    os.replace(src, dst)

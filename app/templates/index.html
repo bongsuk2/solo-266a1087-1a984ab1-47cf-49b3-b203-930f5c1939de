@@ -59,11 +59,21 @@
     <!-- 发布 -->
     <article class="card">
       <div class="card-head"><h2>🚀 发布新版地图</h2><span class="tag">写两个卷</span></div>
-      <p class="hint">每次发布在两个卷写入不可变版本目录并原子切换 current 指针；只有两卷都写完并记入台账才算“完成的发布”。</p>
+      <p class="hint">每次发布先在两个卷写完整不可变版本目录并读回校验，再提交发布记录；两卷数据 + 发布记录都写妥后新版才用于在线读图和新快照。写盘期间旧版仍可打开。</p>
       <div class="form-row">
         <label class="field">
           <span>发布写入延迟 (ms，演练交错用)</span>
           <input id="publish-slow" type="number" min="0" max="5000" step="100" value="0">
+        </label>
+        <label class="field">
+          <span>发布故障注入（演练写盘失败）</span>
+          <select id="publish-failpoint" class="select">
+            <option value="">不注入</option>
+            <option value="tiles">瓦片卷写入失败</option>
+            <option value="tiles_partial">瓦片卷写到一半失败</option>
+            <option value="index">索引卷写入失败</option>
+            <option value="record">发布记录提交失败（两卷数据已写好）</option>
+          </select>
         </label>
         <button id="btn-publish" class="btn btn-primary">发布新版本</button>
       </div>

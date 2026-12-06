@@ -7,3 +7,4 @@ data
 *.pyc
 *.log
 selftest-report.json
+publish-selftest-report.json

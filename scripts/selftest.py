@@ -75,11 +75,15 @@ class Client:
         raise TimeoutError("stop was not force-resumed")
 
 
-def start_server() -> tuple[subprocess.Popen, Path, object]:
-    tmp = Path(tempfile.mkdtemp(prefix="gsb-selftest-"))
-    data = tmp / "data"
-    data.mkdir(parents=True)
-    log_path = tmp / "server.log"
+def start_server(data_dir: Path | None = None) -> tuple[subprocess.Popen, Path, object]:
+    if data_dir is None:
+        tmp = Path(tempfile.mkdtemp(prefix="gsb-selftest-"))
+        data = tmp / "data"
+        data.mkdir(parents=True)
+    else:
+        tmp = data_dir.parent
+        data = data_dir
+    log_path = tmp / f"server-{int(time.time() * 1000)}.log"
     logf = open(log_path, "wb")
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT)
@@ -110,6 +114,20 @@ def start_server() -> tuple[subprocess.Popen, Path, object]:
     return proc, tmp, logf
 
 
+def stop_server(proc: subprocess.Popen, logf) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    try:
+        logf.close()
+    except OSError:
+        pass
+
+
+
 def tile_sha(client: Client, gid: str | None, rel: str) -> tuple[int, str, bytes]:
     url = f"/api/groups/{gid}/tiles/{rel}" if gid else f"/api/live/tiles/{rel}"
     r = client.get(url)
@@ -117,7 +135,7 @@ def tile_sha(client: Client, gid: str | None, rel: str) -> tuple[int, str, bytes
     return len(r.content), hashlib.sha256(r.content).hexdigest(), r.content
 
 
-def run(base_url: str | None) -> int:
+def run(base_url: str | None, owned_data_dir: Path | None = None) -> int:
     owned = False
     proc = None
     tmpdir = None
@@ -127,7 +145,7 @@ def run(base_url: str | None) -> int:
         c.get("/api/health", timeout=10).raise_for_status()
         print(f"使用外部服务：{base_url}")
     else:
-        proc, tmpdir, logf = start_server()
+        proc, tmpdir, logf = start_server(owned_data_dir)
         c = Client("http://127.0.0.1:8123")
         owned = True
         print(f"已启动临时服务，数据目录：{tmpdir / 'data'}")
@@ -349,6 +367,160 @@ def run(base_url: str | None) -> int:
         ids = [g["id"] for g in c.get("/api/groups").json()["groups"]]
         check("四个快照组均在列表中", {g_old, g_a, g_b, g_c} <= set(ids), f"ids={ids}")
 
+        # ------------------------------------------------------------------ #
+        # 6. 发布流程：写盘失败报错、旧版可读、发布记录失败重启恢复
+        # ------------------------------------------------------------------ #
+        print("\n== 6. 发布流程：两卷数据 + 发布记录两阶段提交 ==")
+        st = c.state()
+        live_before = st["live"]["version"]
+        base_url_live = st["live"]
+
+        def live_index_bundle():
+            return c.get("/api/live/index").json()
+
+        def live_tile_bytes(version, rel):
+            r = c.get(f"/api/live/versions/{version}/tiles/{rel}")
+            r.raise_for_status()
+            return r.content
+
+        # 6a. 各写盘故障点都必须返回错误，且在线版本不变
+        for fp, label in (
+            ("tiles", "瓦片卷写入失败"),
+            ("tiles_partial", "瓦片卷写到一半失败"),
+            ("index", "索引卷写入失败"),
+            ("record", "发布记录提交失败"),
+        ):
+            r = c.post("/api/publish", {"failpoint": fp})
+            check(f"{label} -> 500 publish_failed",
+                  r.status_code == 500 and r.json().get("error_code") == "publish_failed",
+                  f"status={r.status_code} body={r.text[:200]}")
+            if owned and proc is not None:
+                # 失败版本的目录不得残留（下一次发布不能复用被污染的数据）
+                next_seq = len(c.state()["publishes"]) + 1
+                failed_ver = f"v{next_seq:04d}"
+                check(f"{label} 未留下失败版本目录",
+                      not (tmpdir / "data" / "pvc-tiles" / "versions" / failed_ver).exists()
+                      and not (tmpdir / "data" / "pvc-index" / "versions" / failed_ver).exists(),
+                      f"version={failed_ver}")
+                check(f"{label} 后发布记录未追加",
+                      [p["version"] for p in c.state()["publishes"]][-1] == live_before,
+                      f"publishes={[p['version'] for p in c.state()['publishes']]}")
+            now_live = c.state()["live"]["version"]
+            check(f"{label} 后在线版本仍为 {live_before}", now_live == live_before,
+                  f"live={now_live}")
+
+        # 6b. 故障解除后可以再发布，版本号不与失败尝试冲突
+        r = c.post("/api/publish", {})
+        check("故障解除后再发布成功", r.status_code == 201, r.text[:200])
+        v7 = r.json()["publish"]["version"]
+        expect_v7 = f"v{int(live_before[1:]) + 1:04d}"
+        check("再次发布使用下一个空闲版本号", v7 == expect_v7, f"{v7} want {expect_v7}")
+        check("发布成功后在线版本前进", c.state()["live"]["version"] == v7)
+        check("失败尝试被计数", c.state()["stats"]["publish_failures_total"] >= 4,
+              f"failures={c.state()['stats'].get('publish_failures_total')}")
+
+        # 6c. 页面“先取索引、后换版、再读瓦片”：带 version 的读取必须同版
+        idx_v7 = live_index_bundle()
+        check("在线索引返回 version 字段", idx_v7.get("version") == v7 and
+              idx_v7["index"]["version"] == v7, f"version={idx_v7.get('version')}")
+        v8 = c.post("/api/publish", {}).json()["publish"]["version"]
+        rel_v7 = idx_v7["index"]["tiles"][12]
+        body_after_switch = live_tile_bytes(v7, rel_v7["path"])
+        check("换版后按旧索引的 version 仍能读完同版瓦片",
+              hashlib.sha256(body_after_switch).hexdigest() == rel_v7["sha256"],
+              f"{rel_v7['path']}")
+        check("换版后不带版本的在线瓦片返回新版",
+              (lambda r: hashlib.sha256(r.content).hexdigest()
+               != rel_v7["sha256"])(c.get(f"/api/live/tiles/{rel_v7['path']}")),
+              "live tile should be new version")
+        live_now = c.get("/api/live/index").json()
+        check("换版后在线索引为 V8", live_now["version"] == v8, live_now["version"])
+        stale = c.get("/api/live/versions/v9999/index")
+        check("按未发布的版本读索引返回 404", stale.status_code == 404, f"status={stale.status_code}")
+
+        # 6d. 写盘期间（slow_ms）旧版地图仍可打开
+        sample_rel = live_now["index"]["tiles"][20]
+        old_version = live_now["version"]
+        result_box = {}
+        import threading as _threading
+
+        def publish_in_background():
+            result_box["resp"] = c.post("/api/publish", {"slow_ms": 1200})
+
+        th = _threading.Thread(target=publish_in_background)
+        th.start()
+        time.sleep(0.5)  # 发布已进入慢写盘阶段，尚未提交记录
+        during = c.state()
+        check("写盘进行中在线版本未提前切换", during["live"]["version"] == old_version,
+              f"live={during['live']['version']} old={old_version}")
+        tile_during = c.get(f"/api/live/versions/{old_version}/tiles/{sample_rel['path']}")
+        check("写盘进行中旧版瓦片仍可打开且哈希不变",
+              tile_during.status_code == 200
+              and hashlib.sha256(tile_during.content).hexdigest() == sample_rel["sha256"],
+              f"status={tile_during.status_code}")
+        old_index_during = c.get(f"/api/live/versions/{old_version}/index")
+        check("写盘进行中旧版索引仍可打开", old_index_during.status_code == 200
+              and old_index_during.json()["version"] == old_version)
+        th.join(timeout=20)
+        v10 = result_box["resp"].json()["publish"]["version"]
+        check("慢写盘发布完成后在线版本前进", c.state()["live"]["version"] == v10,
+              f"live={c.state()['live']['version']} want={v10}")
+
+        v_after_restart_global = {"version": ""}
+
+        # 6e. 发布记录提交失败后重启：仍用最后一次完成的发布，且可再发版
+        r = c.post("/api/publish", {"failpoint": "record"})
+        check("重启前注入发布记录失败返回 500", r.status_code == 500, f"status={r.status_code}")
+        v_before_restart = c.state()["live"]["version"]
+        if owned and proc is not None:
+            stop_server(proc, logf)
+            logf = None
+            proc, tmpdir, logf = start_server(tmpdir / "data")
+            after = c.state()["live"]["version"]
+            check(f"发布记录失败后重启仍用最后一次完成发布 {v_before_restart}",
+                  after == v_before_restart, f"live={after}")
+            hist = [p["version"] for p in c.state()["publishes"]]
+            check("重启后发布历史不含未提交版本",
+                  len(hist) == int(v_before_restart[1:]) and hist[-1] == v_before_restart,
+                  f"hist={hist}")
+            r = c.post("/api/publish", {})
+            check("故障解除后重启仍可再发版", r.status_code == 201, r.text[:200])
+            v_after_restart = r.json()["publish"]["version"]
+            v_after_restart_global["version"] = v_after_restart
+            check("重启后再发版版本号继续递增",
+                  v_after_restart == f"v{int(v_before_restart[1:]) + 1:04d}", v_after_restart)
+
+            # 重启后快照组可以按恢复的最后发布固定版本
+            r = c.post("/api/groups", {
+                "stop_limit_s": 5, "pin_delay_s": 0.1,
+                "volumes": {"tiles": {"duration_s": 0.3, "fail": False},
+                            "index": {"duration_s": 0.3, "fail": False}},
+            })
+            check("重启后可发起快照组", r.status_code == 201, r.text[:200])
+            g_restart = r.json()["group"]["id"]
+            g_restart_rec = c.wait_terminal(g_restart, timeout=15)
+            check("重启后快照组完成并固定最新已完成发布",
+                  g_restart_rec["status"] == "completed"
+                  and g_restart_rec["pinned_version"] == v_after_restart,
+                  f"status={g_restart_rec['status']} pinned={g_restart_rec['pinned_version']}"
+                  f" want={v_after_restart}")
+            tr_r = c.get(f"/api/groups/{g_restart}/trial-read")
+            check("重启后快照组可试读且校验通过",
+                  tr_r.status_code == 200 and tr_r.json()["trial_read"]["verification"]["ok"])
+
+        # 6f. 跨卷错版指针防回退：把 index 卷 current 强行改回旧版，
+        #     在线读图仍以发布记录为准，不会被旧指针带回去
+        if owned and proc is not None:
+            wrong = {"version": v7, "published_at": "stale",
+                     "index_path": f"versions/{v7}/index.json",
+                     "index_sha256": "stale", "tile_count": 85}
+            (tmpdir / "data" / "pvc-index" / "current.json").write_text(
+                json.dumps(wrong), encoding="utf-8")
+            live_after_wrong_pointer = c.get("/api/live/index").json()["version"]
+        check("跨卷 current 错位不影响在线索引版本",
+              live_after_wrong_pointer == c.state()["live"]["version"],
+              f"live={live_after_wrong_pointer}")
+
         # 汇总实测数据
         report = {
             "base_url": c.base,
@@ -356,7 +528,9 @@ def run(base_url: str | None) -> int:
             "checks_total": len(CHECKS),
             "checks_passed": sum(1 for x in CHECKS if x["ok"]),
             "timings_s": TIMINGS,
-            "versions": {"v1": v1, "v2": v2, "v3": v3, "v4": v4, "v5": v5, "v6": v6},
+            "versions": {"v1": v1, "v2": v2, "v3": v3, "v4": v4, "v5": v5, "v6": v6,
+                         "after_failures": v7,
+                         "recovery": v_after_restart_global["version"]},
             "groups": {
                 g_old: {"status": g_old_rec["status"], "pinned": g_old_rec["pinned_version"],
                         "stop_ms": g_old_rec["stop"]["duration_ms"], "readable": True},
@@ -370,6 +544,8 @@ def run(base_url: str | None) -> int:
                       "tiles_ok": g_c_rec["volumes"]["tiles"]["ok"]},
             },
             "peak_intermediate_bytes": peak,
+            "publish_failures": st["stats"].get("publish_failures_total", 0),
+            "live_version": st["live"]["version"],
             "checks": CHECKS,
         }
         out = ROOT / "selftest-report.json"
@@ -378,12 +554,8 @@ def run(base_url: str | None) -> int:
         return 0 if all(x["ok"] for x in CHECKS) else 1
     finally:
         if owned and proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        if logf is not None:
+            stop_server(proc, logf)
+        elif logf is not None:
             logf.close()
         if tmpdir is not None and "--keep-data" not in sys.argv:
             shutil.rmtree(tmpdir, ignore_errors=True)

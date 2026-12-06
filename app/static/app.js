@@ -59,29 +59,32 @@ function renderVolumes(d) {
   $("tiles-path").textContent = `${t.path} （独立挂载卷）`;
   $("index-path").textContent = `${ix.path} （独立挂载卷）`;
 
-  $("tiles-current").textContent = t.current ? t.current.version : "—";
-  $("tiles-count").textContent = t.current ? `${t.current.tile_count} 张` : "—";
-  $("tiles-bytes").textContent = t.current ? fmtBytes(t.current.tiles_bytes) : "—";
+  // 在线版本以发布记录中的“最后一次完成发布”为准
+  const live = d.live || {};
+  $("tiles-current").textContent = live.version || "—";
+  $("tiles-count").textContent = live.version ? `${live.tile_count} 张` : "—";
+  const pub = d.publishes.find((p) => p.version === live.version);
+  $("tiles-bytes").textContent = pub ? fmtBytes(pub.tiles_bytes) : "—";
 
-  $("index-current").textContent = ix.current ? ix.current.version : "—";
-  $("index-count").textContent = ix.current ? `${ix.current.tile_count} 条` : "—";
-  const pub = d.publishes.find((p) => p.version === (ix.current && ix.current.version));
+  $("index-current").textContent = live.version || "—";
+  $("index-count").textContent = live.version ? `${live.tile_count} 条` : "—";
   $("index-bytes").textContent = pub ? fmtBytes(pub.index_bytes) : "—";
-  $("index-sha").textContent = ix.current && ix.current.index_sha256 ? ix.current.index_sha256.slice(0, 12) : "—";
+  $("index-sha").textContent = live.index_sha256 ? live.index_sha256.slice(0, 12) : "—";
   $("index-pointer-preview").textContent = ix.current ? JSON.stringify(ix.current, null, 2) : "尚未发布";
 
-  // 在线瓦片马赛克：z=2 的 4×4
-  const key = `live-${t.current ? t.current.version : "none"}`;
+  // 在线瓦片马赛克：z=2 的 4×4；用带版本的路径，换版后也不会混入新版瓦片
+  const key = `live-${live.version || "none"}`;
   if (state.liveMosaicKey !== key) {
     state.liveMosaicKey = key;
     const box = $("live-mosaic-tiles");
     box.innerHTML = "";
-    if (!t.current) { box.innerHTML = '<span class="muted" style="grid-column:1/-1;padding:10px">暂无瓦片</span>'; return; }
+    if (!live.version) { box.innerHTML = '<span class="muted" style="grid-column:1/-1;padding:10px">暂无瓦片</span>'; return; }
+    const base = `/api/live/versions/${encodeURIComponent(live.version)}/tiles`;
     for (let x = 0; x < 4; x++) for (let y = 0; y < 4; y++) {
       const img = document.createElement("img");
       img.loading = "lazy";
-      img.title = `${t.current.version} · 2/${x}/${y}.png`;
-      img.src = `/api/live/tiles/2/${x}/${y}.png?v=${encodeURIComponent(t.current.version)}`;
+      img.title = `${live.version} · 2/${x}/${y}.png`;
+      img.src = `${base}/2/${x}/${y}.png`;
       box.appendChild(img);
     }
   }
@@ -253,10 +256,14 @@ async function trialRead(gid) {
       [v.tiles_checked === v.tiles_total && v.tiles_ok === v.tiles_total,
         `瓦片校验 ${v.tiles_ok || 0}/${v.tiles_total}（大小 + SHA256）`],
     ];
+    // 试读开始时定格在线版本；对照列全部走该版本的固定路径，
+    // 即使试读过程中发生换版，也不会出现“新索引 + 旧瓦片”的混读
+    const liveBase = tr.live && tr.live.tile_base;
     const groupTiles = tr.tiles.map((t) =>
       `<img loading="lazy" title="${esc(t.path)}" src="${esc(t.url)}">`).join("");
-    const liveTiles = tr.tiles.map((t) =>
-      `<img loading="lazy" title="在线当前 ${esc(t.path)}" src="/api/live/tiles/${t.path}">`).join("");
+    const liveTiles = liveBase ? tr.tiles.map((t) =>
+      `<img loading="lazy" title="在线 ${esc(tr.live.version)} · ${esc(t.path)}" src="${esc(liveBase)}/${esc(t.path)}">`).join("")
+      : '<span class="muted" style="grid-column:1/-1;padding:10px">试读时在线尚无发布</span>';
     box.innerHTML = `
       <div class="trial-head">
         <span class="status-pill st-completed">${esc(tr.group_id)} 可试读</span>
@@ -274,7 +281,7 @@ async function trialRead(gid) {
           <div class="trial-mosaic-wrap">${groupTiles}</div>
         </div>
         <div class="trial-col">
-          <h3>在线卷当前版本（对照；若期间有新发布，颜色/内容不同）</h3>
+          <h3>在线卷版本 ${esc(tr.live.version || "—")}（对照，固定按该版读取）</h3>
           <div class="trial-mosaic-wrap">${liveTiles}</div>
         </div>
       </div>
@@ -305,11 +312,14 @@ $("btn-publish").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     const slow = Number($("publish-slow").value) || 0;
-    const { publish } = await api("/api/publish", { method: "POST", body: JSON.stringify({ slow_ms: slow }) });
+    const failpoint = $("publish-failpoint").value || null;
+    const { publish } = await api("/api/publish", { method: "POST", body: JSON.stringify({ slow_ms: slow, failpoint }) });
     toast(`已发布 ${publish.version}（${publish.tile_count} 张瓦片，${fmtBytes(publish.total_bytes)}）`, "ok");
     await poll();
   } catch (e) {
-    toast(`发布被拒绝：${e.message}`, e.code === "write_stopped" ? "warn" : "err", 6000);
+    const kind = e.code === "write_stopped" ? "warn" : "err";
+    toast(`发布失败：${e.message}`, kind, 8000);
+    await poll();
   } finally { btn.disabled = false; }
 });
 

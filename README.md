@@ -25,7 +25,7 @@ Compose 把三个命名卷挂进容器，前两个分别模拟题目中的两块
 | --- | --- | --- | --- |
 | `map-tiles-pvc` | `/data/pvc-tiles` | `map-tiles-pvc` | 瓦片 PNG（按版本不可变目录） |
 | `map-index-pvc` | `/data/pvc-index` | `map-index-pvc` | 索引清单 `index.json` + current 指针 |
-| `map-drill-state` | `/data/state` | （演练状态卷） | 台账 `drill.json`、`snapshots/<组>/` 正式组副本、`staging/` 中间副本 |
+| `map-drill-state` | `/data/state` | （演练状态卷） | **发布记录 `releases.json`（发布提交点）**、演练台账 `drill.json`、`snapshots/<组>/` 正式组副本、`staging/` 中间副本 |
 
 > 生产 K8s 拓扑参考见 [`deploy/k8s.yaml`](deploy/k8s.yaml)（两个 PVC + 挂载它们的
 > Deployment + Service）。本演练不依赖真实集群。
@@ -45,9 +45,17 @@ python3 -m app.server          # Flask 自带服务器，监听 0.0.0.0:8000
 
 1. **发布新版地图**：点“发布新版本”。每版生成 85 张合法 PNG 瓦片
    （z=0..3，`2^z × 2^z` 张，64×64，颜色/图案随版本变化）和一份带
-   每张瓦片 `size + sha256` 的索引清单；两个卷先写不可变的
-   `versions/vXXXX/`，再原子切换 `current.json`，最后写入发布台账——
-   台账提交后该发布才计为“完成”。
+   每张瓦片 `size + sha256` 的索引清单。发布是两阶段提交：
+   ① 两个卷各自在临时目录写好完整的不可变 `versions/vXXXX/` 并读回校验；
+   ② 全部成功后原子写发布记录 `state/releases.json`（唯一提交点），
+   随后派生更新两卷 `current.json` 并对外可见。写盘期间旧版仍可读；
+   任一写盘或记录失败都返回 500，失败版本数据被清理、记录不追加。
+   页面可勾选“发布故障注入”复现四种失败（瓦片卷 / 半途 / 索引卷 / 发布记录）。
+
+   在线读图：`GET /api/live/index` 返回当前**发布记录中最后一次完成发布**的
+   索引与 `version`（尚无发布时 404 `live_version_not_found`）；页面随后用
+   `/api/live/versions/<version>/tiles/...` 读取同一版瓦片。因此“先拿索引、
+   再换版”的页面也能读完同版瓦片，不会出现新索引配旧瓦片。不带版本的 `/api/live/tiles/...` 只适合单张读取。
 2. **正常双卷快照 + 试读**：在“发起双卷快照”卡片设置两卷的快照耗时
    （秒）与“失败”勾选、停写上限、版本固定模拟耗时，点击发起。
    快照组列表出现 `G0001…`；完成后点该行“试读”（或在左下下拉选择后点
@@ -67,7 +75,26 @@ python3 -m app.server          # Flask 自带服务器，监听 0.0.0.0:8000
 
 页面顶部与组行还展示：每组停写时长（到点强制结束的组带“到点”标记）、
 全局**中间副本峰值字节**与当前中间副本字节（`staging/` 计量）、
-每组可展开的事件日志和校验 JSON。
+每组可展开的事件日志和校验 JSON。发布故障注入失败时会弹出错误原因，
+并明确提示当前在线版本仍为哪一版。
+
+### 发布与一致性语义（本次修复）
+
+- **提交顺序**：两卷数据完整写入并读回校验 → 写发布记录（fsync+原子 rename）
+  → 才让新版用于在线读图和新发起的快照。发布记录是唯一权威，卷上的
+  `current.json` 只是派生的展示/兼容指针，损坏或错位都不会改变在线版本。
+- **写盘期间可读**：新版本目录写入的是新的 `versions/<v>` 路径，旧窗口内
+  的读图仍按旧版不可变目录 + 旧发布记录，直到记录提交才切换。
+- **失败即报错**：瓦片卷失败、半途失败、索引卷失败、发布记录失败均返回
+  `500 publish_failed`，并 best-effort 清理该版本两卷目录，记录不追加；
+  故障解除后可直接再发布（用下一个空闲序号）。
+- **重启恢复**：启动时从 `state/releases.json` 读取发布记录，选最后一条
+  两卷数据校验通过的记录作为在线版本；未提交的孤儿版本目录被清理。
+  若记录文件缺失，会尝试从旧版 `drill.json` 台账迁移（只采纳两卷数据完整
+  且索引可校验的版本，不会沿用旧实现可能错位的 `current` 指针）。
+- **同版读图**：索引响应与瓦片路由都带 `version` 约束；指定版本只解析该
+  已完成发布的路径，换版后旧版瓦片仍可逐一读完（自测对两版各 85 张全量
+  比对哈希）。
 
 ## 3. 实现要点
 
@@ -76,7 +103,7 @@ app/
   config.py    路径/参数（环境变量覆盖，Compose 注入 PVC 挂载路径）
   storage.py   卷布局、PNG 生成、原子写、整卷复制到 staging、ByteMeter、
                组副本哈希校验、试读路径安全解析（正则 + resolve 防穿越）
-  engine.py    DrillEngine：发布台账、全局停写会话 + threading.Timer 截止、
+  engine.py    DrillEngine：发布记录两阶段提交、全局停写会话 + threading.Timer 截止、
                快照组状态机、双卷并行任务、失败判定、JSON 持久化、试读聚合
   server.py    Flask 路由 / API / 错误码 / 页面与文件服务
   templates/index.html, static/app.js, static/styles.css
@@ -88,18 +115,18 @@ Dockerfile / docker-compose.yml / requirements.txt
 ### 时序与一致性设计
 
 - **版本固定点在发起请求内同步完成捕获**：`POST /api/groups` 在请求线程中
-  建组、把 `target_version` 记为发布台账最后一条完成记录、打开全局停写会话并
+  建组、把 `target_version` 记为发布记录最后一条完成记录、打开全局停写会话并
   启动截止定时器，然后才启动后台编排线程。因此响应返回后任何发布都被拒。
 - **停写窗口只覆盖“固定所需版本”的临界区**：后台线程执行可配置的固定模拟
   耗时；固定提交与结束停写在同一把状态锁内完成（与截止定时器互斥，形成
   线性化竞争：谁先拿到锁谁生效）。固定成功即取消定时器、恢复写入并记录真实
   停写时长；若截止定时器先触发，则强制恢复写入、置 `expired`，编排线程醒来
   后把组判为 `version_not_pinned_by_deadline`。
-- **为什么写入恢复后仍能拷出一致副本**：发布是“不可变版本目录 + 原子
-  `current.json` 指针”的追加式布局，固定版本的目录在发布完成后永不修改；
-  快照复制的是整个卷，即使复制期间有新发布追加，也不会破坏固定版本树。
+- **为什么写入恢复后仍能拷出一致副本**：发布是“不可变版本目录 + 原子发布
+  记录提交”的追加式布局，固定版本的目录在发布完成后永不修改；快照复制的是
+  整个卷，即使复制期间有新发布追加，也不会破坏固定版本树。
   试读不依赖组副本里的 `current`，而是严格按组记录的 `pinned_version` 从
-  `snapshots/<gid>/<vol>/versions/<pinned>/` 读取，并用发布台账中的
+  `snapshots/<gid>/<vol>/versions/<pinned>/` 读取，并用发布记录中的
   索引哈希与每张瓦片的 `size/sha256` 做全量校验。
 - **快照副本流程**：卷 → `staging/<gid>/<vol>/`（逐文件原子落盘、
   `ByteMeter` 按字节计数并维护峰值）→ 同文件系统 `os.replace` 提升为
@@ -118,15 +145,18 @@ Dockerfile / docker-compose.yml / requirements.txt
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/health` | 健康检查 |
-| `GET` | `/api/state` | 全量状态：卷指针、发布台账、组列表、事件、停写会话、字节统计 |
-| `POST` | `/api/publish` | 发布新版；body `{"slow_ms":0}`；停写中 409 |
+| `GET` | `/api/state` | 全量状态：在线版本、卷指针、发布记录、组列表、事件、停写会话、字节统计 |
+| `POST` | `/api/publish` | 发布新版；body `{"slow_ms":0,"failpoint":null}`；停写中 409；写盘/记录失败 500 `publish_failed` |
 | `POST` | `/api/settings` | 更新默认停写上限 / 固定延迟 |
 | `POST` | `/api/groups` | 发起双卷快照；body 见下 |
 | `GET` | `/api/groups/<id>` | 组详情（事件、卷结果、停写指标、校验） |
 | `GET` | `/api/groups/<id>/trial-read` | 试读聚合（索引清单 + 瓦片清单 + 校验）；不可读 409 |
 | `GET` | `/api/groups/<id>/index` | 仅返回该组副本的固定版 `index.json` |
 | `GET` | `/api/groups/<id>/tiles/<z>/<x>/<y>.png` | 仅返回该组固定版本树内的瓦片（路径白名单 + 防穿越） |
-| `GET` | `/api/live/index`、`/api/live/tiles/...` | 在线地图服务：始终读两个卷的当前发布 |
+| `GET` | `/api/live/index` | 在线索引：发布记录中最后一次完成发布的版本 + 清单 |
+| `GET` | `/api/live/versions/<v>/index` | 指定已完成版本的索引（换版后仍可读旧版） |
+| `GET` | `/api/live/versions/<v>/tiles/<z>/<x>/<y>.png` | 指定版本的瓦片（页面批量读图用） |
+| `GET` | `/api/live/tiles/<z>/<x>/<y>.png` | 请求瞬间活动版本的瓦片（单张读取，带 `X-Map-Version`） |
 
 发起快照的 body 示例：
 
@@ -148,22 +178,35 @@ python3 scripts/selftest.py                 # 自动起临时服务 + 临时数�
 python3 scripts/selftest.py --base-url http://localhost:8000   # 打 Compose 起的服务
 ```
 
-`scripts/selftest.py` 用真实 HTTP 覆盖 54 项断言，输出逐项 PASS/FAIL，
-并写 `selftest-report.json`。本次交付前在沙箱内实测结果：
+`scripts/selftest.py` 用真实 HTTP 覆盖 92 项断言（含发布两阶段提交、
+四种写盘故障、换版后的同版读图、记录失败后重启恢复），输出逐项 PASS/FAIL，
+并写 `selftest-report.json`。另有专项脚本：
 
-- **结果：54/54 全部 PASS**（Flask 3.1.3 / Python 3.11，另用 Dockerfile
-  同款 Waitress 入口做过冒烟：发布 85 瓦片 → 快照 G0001 completed →
-  试读校验通过 → 组瓦片路由返回合法 PNG）。
-- 场景与关键实测数据（报告中的一次运行，6 个发布版本、4 个快照组）：
+```bash
+python3 scripts/selftest_publish.py                          # 发布/换版/重启专项 37 项
+python3 scripts/selftest_publish.py --base-url http://localhost:8000
+```
+
+本次交付前在沙箱内实测结果：
+
+- **结果：`selftest.py` 92/92 PASS；`selftest_publish.py` 37/37 PASS**
+  （Flask 3.1.3 / Python 3.11.2，用 Dockerfile 同款 Waitress 入口
+  `python -m waitress app.server:app` 做过冒烟）。
+- 原有快照场景实测不变：
 
 | 场景 | 组 | 配置 | 实测 |
 | --- | --- | --- | --- |
-| 正常基线 + 试读 | G0001 | pin 0.1s，两卷各 0.4s | `completed`，固定 `v0002`，停写 **102.4 ms**，校验全过，瓦片 SHA256 与台账一致；端到端 0.93s |
-| 交错发布 | G0002 | pin 1.2s，两卷各 2.0s，上限 10s | 停写中发布 **409**（拦截计数 1）；pin 后发布 V4 与 2s 后台拷贝交错；组固定 **`v0003`**，停写 **1203.4 ms**（无到点）；组内瓦片哈希=V3，在线已是 V4 且同路径瓦片哈希不同；端到端 4.02s |
+| 正常基线 + 试读 | G0001 | pin 0.1s，两卷各 0.4s | `completed`，固定 `v0002`，停写 **101 ms**，校验全过，瓦片 SHA256 与台账一致；端到端 0.93s |
+| 交错发布 | G0002 | pin 1.2s，两卷各 2.0s，上限 10s | 停写中发布 **409**（拦截计数 1）；pin 后发布 V4 与 2s 后台拷贝交错；组固定 **`v0003`**，停写 **1201 ms**（无到点）；组内瓦片哈希=V3，在线已是 V4 且同路径瓦片哈希不同；端到端 3.94s |
 | 停写到期 / 版本未固定 | G0003 | 上限 **1.0s**，pin **2.5s** | 截止定时器客户端观测 **1.04s** 强制恢复；到点后发布 V6 成功；组失败 `version_not_pinned_by_deadline`，停写记录 **1000.3 ms**（capped），试读 409；端到端 2.51s |
 | 单卷失败 | G0004 | 瓦片 0.6s 成功，索引 0.6s 注入失败 | 组失败 `volume_snapshot_failed`；索引卷 `ok=false/injected=true`，瓦片卷 `ok=true`；试读 409；端到端 1.85s |
 | 旧组可用 | G0001/G0002 | — | G0003、G0004 失败后，G0001（v0002）与 G0002（v0003）试读均 200 且版本不变 |
-| 计量 / 安全 | — | — | 中间副本**峰值 156,094 字节**，结束后当前中间副本归 0；`../` 穿越返回 4xx；合法组瓦片返回 `image/png` 且 PNG 魔数正确；不存在组 404 |
+| 计量 / 安全 | — | — | 中间副本峰值 >0，结束后当前中间副本归 0；`../` 穿越返回 4xx；合法组瓦片返回 `image/png` 且 PNG 魔数正确；不存在组 404 |
+| 发布写盘失败（4 种） | — | 瓦片卷 / 半途 / 索引卷 / 发布记录 | 均 **500 `publish_failed`**；在线版本保持 v0006（本次运行）；两卷无失败版本目录；记录不追加；故障解除后再发布为 v0007 |
+| 换版同版读图 | — | 取 V7 索引 → 发布 V8 → 读 V7 瓦片 | 按 V7 的 `version` 读完 **85/85** 张且哈希全等；不带版本返回 V8 瓦片；未发布版本 404 |
+| 写盘期间可读 | — | `slow_ms=1200` 后台发布 | 写盘期间在线仍为旧版，旧版索引/瓦片 200 且哈希不变；提交后才切换 |
+| 发布记录失败后重启 | — | 注入 record 失败 → 重启 | 重启后在线仍为 v0009；发布历史无未提交版本；再发版 v0010 成功；快照固定 v0010 并试读通过 |
+| 跨卷指针错位 | — | 手动把 index `current` 改回旧版 | 在线索引仍为记录中的活动版本，不回落 |
 
 其余核对：`python3 -m compileall app` 通过；`node --check app/static/app.js`
 通过；`docker-compose.yml` 经 YAML 解析（1 个服务、3 个卷、3 个挂载）与
@@ -171,21 +214,31 @@ Dockerfile 关键指令静态核对通过。
 
 ## 5. 已知边界 / 未完成项（如实说明）
 
-1. **本沙箱没有 Docker 守护进程、无 root/sudo 且禁止用户命名空间**，因此
-   未能在交付环境里真正执行 `docker compose up` 与构建镜像；Compose 文件、
-   Dockerfile 已做语法/结构校验，应用已用 Dockerfile 中同一 WSGI 入口
+1. **本沙箱没有 Docker 守护进程/CLI（`docker: command not found`），
+   也没有 podman/nerdctl，无 root/sudo**，因此未能在交付环境里真正执行
+   `docker compose up` 与构建镜像；Compose 文件、Dockerfile 已做 YAML/结构
+   校验，应用已用 Dockerfile 中同一 WSGI 入口
    （`python -m waitress app.server:app`）在本机实测通过。在有 Docker 的
-   机器上 `docker compose up --build` 即可复现全部自测（也可再跑
-   `python3 scripts/selftest.py --base-url http://localhost:8000`）。
+   机器上 `docker compose up --build` 后，可跑
+   `python3 scripts/selftest.py --base-url http://localhost:8000` 与
+   `python3 scripts/selftest_publish.py --base-url http://localhost:8000`
+   （后者在外部服务模式下会跳过“重启服务”“改卷指针”这两类需要本地数据目录的检查）。
+   重启验证在本机是用同一数据目录真实停止/重启服务进程完成的（Flask 开发服务器与
+   Dockerfile 同款 Waitress 入口都跑过：发布 → 三种写盘失败 → 恢复发布 →
+   换版后旧版瓦片哈希一致 → 快照试读通过 → 重启后在线版本与旧快照组均保持）。
 2. 快照是**本地目录复制的演练模型**（staging 中间副本 → rename 组副本），
    没有对接真实 Kubernetes CSI `VolumeSnapshot` / 快照控制器；“快照耗时”
    与“成败”是页面可注入的模拟参数，用于编排演练与故障演示。
 3. 停写是**应用级屏障**（HTTP 发布返回 409 + 引擎状态位 + 截止定时器），
    不是存储卷级 freeze；真实环境中应配合快照前的文件系统 freeze / CSI
    一致性快照。
-4. 状态持久化为单进程 JSON（`state/drill.json`），按单副本演练设计；
+4. 状态持久化为单进程 JSON（发布记录 `state/releases.json`、演练台账
+   `state/drill.json`），按单副本演练设计（多副本并发发布需要额外分布式锁）；
    进程重启后仍在 running 的组会被标记 `interrupted_by_restart`，
    残留 staging 中间副本启动时清理。
-5. 未做浏览器自动化截图（环境无浏览器）；前端逻辑经 Node 语法检查与
-   全部 API 联调验证，页面 HTML/JS/CSS 均由 Flask 正常返回。
-6. 按要求本次只交付工作区改动，**未创建 git commit**；如需提交可再执行。
+5. 未做浏览器自动化截图（环境无浏览器、无 Playwright）；前端逻辑经
+   `node --check` 与全部 API 联调验证，页面 HTML/JS/CSS 均由 Flask 正常返回。
+6. “发布记录提交失败”除页面可选的演练注入外，真实磁盘写失败会以同样的
+   `PublishFailed` 路径返回 500；本次通过注入点验证，未对真实只读卷做破坏性
+   测试。
+7. 按要求本次只交付工作区改动，**未创建 git commit**；如需提交可再执行。

@@ -28,6 +28,8 @@ STATE_DIR: Path = _path("STATE_DIR", DATA_ROOT / "state")
 SNAPSHOT_ROOT: Path = _path("SNAPSHOT_ROOT", STATE_DIR / "snapshots")
 STAGING_ROOT: Path = _path("STAGING_ROOT", STATE_DIR / "staging")
 STATE_FILE: Path = _path("STATE_FILE", STATE_DIR / "drill.json")
+# 发布记录（两阶段提交的持久台账）：在线读图与新快照的唯一权威来源
+RELEASES_FILE: Path = _path("RELEASES_FILE", STATE_DIR / "releases.json")
 
 DEFAULT_STOP_LIMIT_S: float = float(os.environ.get("MAP_STOP_LIMIT_DEFAULT", "8"))
 
@@ -49,5 +51,6 @@ def ensure_layout() -> None:
         STAGING_ROOT,
         TILES_ROOT / "versions",
         INDEX_ROOT / "versions",
+        RELEASES_FILE.parent,
     ):
         path.mkdir(parents=True, exist_ok=True)
